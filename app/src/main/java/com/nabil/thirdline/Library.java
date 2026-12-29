@@ -24,7 +24,23 @@ final class Library {
   static List<File> list(Context c) {
     List<File> out = new ArrayList<>();
     File[] all = root(c).listFiles();
-    if (all != null) for (File f : all) if (photo(f).length() > 0) out.add(f);
+    if (all != null) for (File f : all) if (photo(f).length() > 0 && !deleted(f).exists()) out.add(f);
+    out.sort((a, b) -> b.getName().compareTo(a.getName()));
+    return out;
+  }
+
+  static File deleted(File item) { return new File(item, "deleted"); }
+  static File favourite(File item) { return new File(item, "favourite"); }
+  static File live(File item) { return new File(item, "live.mp4"); }
+  static void mark(File marker) { try { marker.createNewFile(); } catch (IOException ignored) {} }
+
+  /** Recently deleted items; anything older than 30 days is removed for good. */
+  static List<File> trash(Context c) {
+    List<File> out = new ArrayList<>();
+    File[] all = root(c).listFiles();
+    if (all != null) for (File f : all) if (deleted(f).exists()) {
+      if (System.currentTimeMillis() - deleted(f).lastModified() > 30L * 86400000) delete(f); else out.add(f);
+    }
     out.sort((a, b) -> b.getName().compareTo(a.getName()));
     return out;
   }
@@ -64,5 +80,19 @@ final class Library {
       if (u != null) c.getContentResolver().delete(u, null, null);
       return false;
     }
+  }
+
+  static File albumFile(File item) { return new File(item, "album"); }
+  static String album(File item) {
+    try { return new String(Files.readAllBytes(albumFile(item).toPath()), StandardCharsets.UTF_8); } catch (IOException e) { return ""; }
+  }
+  static void setAlbum(File item, String name) {
+    if (name.isEmpty()) { albumFile(item).delete(); return; }
+    try { Files.write(albumFile(item).toPath(), name.getBytes(StandardCharsets.UTF_8)); } catch (IOException ignored) {}
+  }
+  static Set<String> albums(Context c) {
+    Set<String> out = new TreeSet<>();
+    for (File f : list(c)) if (!album(f).isEmpty()) out.add(album(f));
+    return out;
   }
 }
