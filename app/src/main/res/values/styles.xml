@@ -1,0 +1,4 @@
+<resources><style name="App" parent="android:Theme.Material.NoActionBar">
+<item name="android:windowBackground">#101412</item><item name="android:colorAccent">#7FE0C2</item>
+<item name="android:windowOptOutEdgeToEdgeEnforcement" xmlns:tools="http://schemas.android.com/tools" tools:targetApi="35">true</item>
+</style></resources>
