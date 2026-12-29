@@ -2,6 +2,7 @@ package com.nabil.thirdline;
 
 import android.graphics.*;
 import java.util.Random;
+import java.util.stream.IntStream;
 
 /** Film looks, adjustments and print borders. */
 final class Develop {
@@ -13,7 +14,75 @@ final class Develop {
   static final String[] SLIDERS = {"Exposure", "Contrast", "Saturation", "Warmth", "Tint", "Fade", "Grain", "Vignette"};
   static final String[] FRAMES = {"No frame", "White", "Paper", "Black", "Film strip", "Specs"};
 
-  static Bitmap render(Bitmap src, int[] v, int frame, String date, String specs) {
+  static final String[] BANDS = {"Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"};
+  private static final float[] HUES = {0, 30, 60, 120, 180, 240, 280, 320, 360};
+
+  /** Curve channels (all, red, green, blue) and hue/saturation/lightness per colour band. */
+  static final class Tone {
+    final float[][] curves = new float[4][5];
+    final int[][] hsl = new int[8][3];
+    Tone() { reset(); }
+    void reset() {
+      for (float[] c : curves) for (int i = 0; i < 5; i++) c[i] = i / 4f;
+      for (int[] band : hsl) java.util.Arrays.fill(band, 0);
+    }
+    boolean curved() { for (float[] c : curves) for (int i = 0; i < 5; i++) if (Math.abs(c[i] - i / 4f) > .001f) return true; return false; }
+    boolean mixed() { for (int[] b : hsl) if (b[0] != 0 || b[1] != 0 || b[2] != 0) return true; return false; }
+  }
+
+  /** Smooth monotone interpolation through five evenly spaced points. */
+  static int[] curve(float[] y) {
+    float[] d = new float[4], m = new float[5];
+    for (int i = 0; i < 4; i++) d[i] = (y[i + 1] - y[i]) * 4;
+    m[0] = d[0]; m[4] = d[3];
+    for (int i = 1; i < 4; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : 2 * d[i - 1] * d[i] / (d[i - 1] + d[i]);
+    int[] lut = new int[256];
+    for (int x = 0; x < 256; x++) {
+      int i = Math.min(3, x * 4 / 255);
+      float t = x / 255f * 4 - i, t2 = t * t, t3 = t2 * t;
+      float v = (2 * t3 - 3 * t2 + 1) * y[i] + (t3 - 2 * t2 + t) * m[i] / 4 + (-2 * t3 + 3 * t2) * y[i + 1] + (t3 - t2) * m[i + 1] / 4;
+      lut[x] = Math.max(0, Math.min(255, Math.round(v * 255)));
+    }
+    return lut;
+  }
+
+  private static void grade(Bitmap bitmap, Tone tone) {
+    boolean curved = tone.curved(), mixed = tone.mixed();
+    if (!curved && !mixed) return;
+    int w = bitmap.getWidth(), h = bitmap.getHeight();
+    int[] px = new int[w * h]; bitmap.getPixels(px, 0, w, 0, 0, w, h);
+    int[] all = curve(tone.curves[0]);
+    int[][] rgb = new int[3][256];
+    for (int c = 0; c < 3; c++) { int[] one = curve(tone.curves[c + 1]); for (int i = 0; i < 256; i++) rgb[c][i] = one[all[i]]; }
+    // Per-degree adjustments, blended between neighbouring bands.
+    float[][] shift = new float[361][3];
+    for (int deg = 0; deg <= 360; deg++) {
+      int b = 0; while (b < 7 && deg >= HUES[b + 1]) b++;
+      float t = Math.min(1, (deg - HUES[b]) / (HUES[b + 1] - HUES[b]));
+      for (int k = 0; k < 3; k++) shift[deg][k] = tone.hsl[b][k] * (1 - t) + tone.hsl[(b + 1) % 8][k] * t;
+    }
+    IntStream.range(0, h).parallel().forEach(y -> {
+      float[] hsv = new float[3];
+      for (int i = y * w; i < (y + 1) * w; i++) {
+        int p = px[i], r = p >> 16 & 255, g = p >> 8 & 255, b = p & 255;
+        if (curved) { r = rgb[0][r]; g = rgb[1][g]; b = rgb[2][b]; }
+        int out = (p & 0xff000000) | r << 16 | g << 8 | b;
+        if (mixed) {
+          Color.RGBToHSV(r, g, b, hsv);
+          float[] a = shift[(int) hsv[0]];
+          float colour = Math.min(1, hsv[1] * 2.5f);   // leave greys alone
+          hsv[0] = (hsv[0] + a[0] * .3f * colour + 360) % 360;
+          hsv[1] = Math.max(0, Math.min(1, hsv[1] * (1 + a[1] / 100f * colour)));
+          hsv[2] = Math.max(0, Math.min(1, hsv[2] * (1 + a[2] / 200f * colour)));
+          out = Color.HSVToColor(p >>> 24, hsv);
+        }
+        px[i] = out;
+      }
+    });
+    bitmap.setPixels(px, 0, w, 0, 0, w, h);
+  }
+
+  static Bitmap render(Bitmap src, int[] v, Tone tone, int frame, String date, String specs) {
     int w = src.getWidth(), h = src.getHeight();
     Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
     Canvas c = new Canvas(out);
@@ -28,6 +97,7 @@ final class Develop {
         0,0,0,1,0}));
     p.setColorFilter(new ColorMatrixColorFilter(m));
     c.drawBitmap(src, 0, 0, p);
+    grade(out, tone);
     if (v[7] > 0) {
       Paint shade = new Paint();
       shade.setShader(new RadialGradient(w / 2f, h / 2f, (float) Math.hypot(w, h) / 2,

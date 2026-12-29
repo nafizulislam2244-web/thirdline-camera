@@ -10,7 +10,6 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
-import android.net.Uri;
 import android.os.Bundle;
 import android.util.Rational;
 import android.view.*;
@@ -22,8 +21,13 @@ import androidx.camera.core.*;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraMetadata;
+import android.hardware.camera2.CaptureRequest;
+import androidx.camera.camera2.interop.*;
 import java.io.File;
 
+@androidx.annotation.OptIn(markerClass = ExperimentalCamera2Interop.class)
 public class CameraActivity extends ComponentActivity implements SensorEventListener {
   private static final String[] RATIO_NAMES = {"3:4", "4:5", "1:1", "9:16"};
   private static final int[][] RATIOS = {{3, 4}, {4, 5}, {1, 1}, {9, 16}};
@@ -32,6 +36,16 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
   private FrameLayout stage, box; private SeekBar zoom, exposure;
   private Camera camera; private ImageCapture capture; private Button shutter;
   private SensorManager sensors;
+  private LinearLayout tray, zoomRow; private ImageView thumbnail;
+  private Button scanButton; private boolean autoShot = true; private int steady; private float lastZoom = 1;
+  private final Tracker tracker = new Tracker();
+  private Coach coach; private String advice = "";
+  private RectF home, anchor;     // planned frame and subject position when it was planned
+  private boolean raw, rawReady, manual, visible;
+  private android.util.Range<Integer> isoRange; private android.util.Range<Long> timeRange;
+  private int iso = 200; private long exposureNs = 10_000_000L;
+  private LinearLayout manualPanel; private SeekBar isoBar, timeBar; private TextView manualText;
+  private Button rawButton, manualButton;
   private ActivityResultLauncher<String> permission, picker;
 
   @Override protected void onCreate(Bundle state) {
@@ -39,59 +53,197 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
     permission = registerForActivityResult(new ActivityResultContracts.RequestPermission(), ok -> {
       if (ok) start(); else hint.setText("Allow camera access in Settings to take photos. Import still works.");
     });
-    picker = registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> { if (uri != null) edit(uri, ""); });
+    picker = registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
+      if (uri == null) return;
+      File item = Library.create(this);
+      try { Library.copy(this, uri, Library.photo(item)); open(item, "", takenDate(item)); }
+      catch (Exception e) { Library.delete(item); hint.setText("Couldn't import that photo."); }
+    });
+    coach = new Coach();
 
-    LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
-    LinearLayout top = Ui.scrollRow(this, root);
-    Ui.button(this, top, "3:4", v -> { ratio = (ratio + 1) % 4; ((Button) v).setText(RATIO_NAMES[ratio]); overlay.target = null; layoutBox(); });
-    Ui.button(this, top, "Flash off", v -> {
+    getWindow().setStatusBarColor(Color.BLACK); getWindow().setNavigationBarColor(Color.BLACK);
+    LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(Color.BLACK);
+
+    LinearLayout top = new LinearLayout(this); top.setGravity(Gravity.CENTER_VERTICAL);
+    root.addView(top, new LinearLayout.LayoutParams(-1, dp(52)));
+    cell(top, chip("⚡ Off", v -> {
       flash = flash == ImageCapture.FLASH_MODE_OFF ? ImageCapture.FLASH_MODE_AUTO
           : flash == ImageCapture.FLASH_MODE_AUTO ? ImageCapture.FLASH_MODE_ON : ImageCapture.FLASH_MODE_OFF;
-      ((Button) v).setText(flash == ImageCapture.FLASH_MODE_OFF ? "Flash off" : flash == ImageCapture.FLASH_MODE_AUTO ? "Flash auto" : "Flash on");
+      ((Button) v).setText(flash == ImageCapture.FLASH_MODE_OFF ? "⚡ Off" : flash == ImageCapture.FLASH_MODE_AUTO ? "⚡ Auto" : "⚡ On");
       if (capture != null) capture.setFlashMode(flash);
+    }));
+    rawButton = chip("RAW off", v -> {
+      if (!rawReady) { hint.setText("This camera doesn't offer RAW to apps."); return; }
+      raw = !raw; start();
     });
-    Ui.button(this, top, "Grid", v -> { overlay.grid = !overlay.grid; overlay.invalidate(); });
-    Ui.button(this, top, "Pose: Off", v -> {
-      overlay.pose = (overlay.pose + 1) % Overlay.POSES.length;
-      ((Button) v).setText("Pose: " + Overlay.POSES[overlay.pose]); overlay.invalidate();
-    });
-    Ui.button(this, top, "Flip", v -> {
-      lens = lens == CameraSelector.LENS_FACING_BACK ? CameraSelector.LENS_FACING_FRONT : CameraSelector.LENS_FACING_BACK;
-      overlay.target = null; start();
-    });
+    cell(top, rawButton);
+    cell(top, chip("⌃", v -> {
+      boolean show = tray.getVisibility() != View.VISIBLE;
+      tray.setVisibility(show ? View.VISIBLE : View.GONE); ((Button) v).setText(show ? "⌄" : "⌃");
+    }));
+    manualButton = chip("Auto", v -> toggleManual());
+    cell(top, manualButton);
+    cell(top, chip("3:4", v -> { ratio = (ratio + 1) % 4; ((Button) v).setText(RATIO_NAMES[ratio]); clearSubject(); layoutBox(); }));
 
     stage = new FrameLayout(this);
     box = new FrameLayout(this);
     preview = new PreviewView(this);
     preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
     overlay = new Overlay(this);
-    overlay.onDrawn = () -> guide(overlay.target);
+    overlay.onSizing = () -> { tracker.clear(); overlay.subject = null; hint.setText("Size your frame. It holds when you lift your finger."); };
+    overlay.onDrawn = () -> {
+      RectF t = overlay.target;
+      follow(t, new RectF(t.centerX() - t.width() / 3, t.centerY() - t.height() / 3, t.centerX() + t.width() / 3, t.centerY() + t.height() / 3));
+      overlay.subject = null; advice = ""; guide(t);
+    };
+    overlay.onTap = (x, y) -> {
+      RectF s = new RectF(x - .12f, y - .08f, x + .12f, y + .08f);
+      follow(new RectF(overlay.target == null ? frameAround(x, y) : overlay.target), s);
+      advice = ""; guide(overlay.target);
+    };
     box.addView(preview); box.addView(overlay);
     stage.addView(box);
+
+    LinearLayout floating = new LinearLayout(this); floating.setOrientation(LinearLayout.VERTICAL); floating.setGravity(Gravity.CENTER_HORIZONTAL);
+    hint = new TextView(this); hint.setGravity(Gravity.CENTER); hint.setTextColor(0xffffb454); hint.setMaxLines(3);
+    hint.setShadowLayer(6, 0, 1, Color.BLACK); hint.setText(IDLE); hint.setPadding(dp(16), 0, dp(16), dp(6));
+    floating.addView(hint);
+    zoomRow = new LinearLayout(this); zoomRow.setBackground(round(0x66000000)); zoomRow.setPadding(dp(4), dp(3), dp(4), dp(3));
+    floating.addView(zoomRow, new LinearLayout.LayoutParams(-2, -2));
+    FrameLayout.LayoutParams low = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM); low.bottomMargin = dp(10);
+    stage.addView(floating, low);
     root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
     stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> { if (r - l != or - ol || b - t != ob - ot) v.post(this::layoutBox); });
 
-    hint = new TextView(this); hint.setGravity(Gravity.CENTER); hint.setTextColor(0xffffb454);
-    hint.setText("Tap Scan, or drag a box around what you like"); root.addView(hint);
-    zoom = slider(root, "Zoom", p -> { if (camera != null) camera.getCameraControl().setLinearZoom(p / 100f); });
-    exposure = slider(root, "Light", p -> {
+    tray = new LinearLayout(this); tray.setOrientation(LinearLayout.VERTICAL); tray.setVisibility(View.GONE);
+    zoom = slider(tray, "Zoom", p -> { if (camera != null) camera.getCameraControl().setLinearZoom(p / 100f); });
+    exposure = slider(tray, "Light", p -> {
       if (camera == null) return;
       android.util.Range<Integer> r = camera.getCameraInfo().getExposureState().getExposureCompensationRange();
       camera.getCameraControl().setExposureCompensationIndex(Math.round(r.getLower() + (r.getUpper() - r.getLower()) * p / 100f));
     });
     exposure.setProgress(50);
+    LinearLayout extras = new LinearLayout(this); tray.addView(extras);
+    cell(extras, chip("Grid", v -> { overlay.grid = !overlay.grid; overlay.invalidate(); }));
+    cell(extras, chip("Import", v -> picker.launch("image/*")));
+    cell(extras, chip("Flip", v -> {
+      lens = lens == CameraSelector.LENS_FACING_BACK ? CameraSelector.LENS_FACING_FRONT : CameraSelector.LENS_FACING_BACK;
+      clearSubject(); manual = false; raw = false; start();
+    }));
+    cell(extras, chip("Auto shot on", v -> { autoShot = !autoShot; ((Button) v).setText(autoShot ? "Auto shot on" : "Auto shot off"); }));
+    root.addView(tray);
 
-    LinearLayout bottom = new LinearLayout(this); bottom.setGravity(Gravity.CENTER);
-    Ui.button(this, bottom, "Import", v -> picker.launch("image/*"));
-    Ui.button(this, bottom, "Scan", v -> scan());
-    shutter = Ui.button(this, bottom, "⬤", v -> shoot()); shutter.setTextSize(40);
-    Ui.button(this, bottom, "Clear", v -> { overlay.target = null; overlay.invalidate(); shutter.setTextColor(Color.WHITE); hint.setText(""); });
-    root.addView(bottom);
+    manualPanel = new LinearLayout(this); manualPanel.setOrientation(LinearLayout.VERTICAL);
+    manualText = new TextView(this); manualText.setGravity(Gravity.CENTER); manualPanel.addView(manualText);
+    isoBar = slider(manualPanel, "ISO", p -> {
+      iso = (int) Math.round(isoRange.getLower() * Math.pow((double) isoRange.getUpper() / isoRange.getLower(), p / 100.0)); applyManual(); });
+    timeBar = slider(manualPanel, "Speed", p -> {
+      long max = Math.min(timeRange.getUpper(), 1_000_000_000L);
+      exposureNs = Math.round(timeRange.getLower() * Math.pow((double) max / timeRange.getLower(), p / 100.0)); applyManual(); });
+    manualPanel.setVisibility(View.GONE); root.addView(manualPanel);
+
+    LinearLayout modes = new LinearLayout(this); modes.setGravity(Gravity.CENTER);
+    cell(modes, mode("PHOTO", v -> { clearSubject(); hint.setText(""); overlay.pose = 0; overlay.invalidate(); if (manual) toggleManual(); }));
+    cell(modes, mode("COACH", v -> scan()));
+    cell(modes, mode("POSE", v -> {
+      overlay.pose = (overlay.pose + 1) % Overlay.POSES.length; overlay.invalidate();
+      hint.setText(overlay.pose == 0 ? "Pose guide off" : "Pose: " + Overlay.POSES[overlay.pose] + ". Tap POSE for the next one.");
+    }));
+    cell(modes, mode("PRO", v -> toggleManual()));
+    modeButtons[0].setTextColor(0xffffb454);
+    root.addView(modes, new LinearLayout.LayoutParams(-1, dp(44)));
+
+    FrameLayout bottom = new FrameLayout(this);
+    thumbnail = new ImageView(this); thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    thumbnail.setBackground(round(0xff222222)); thumbnail.setClipToOutline(true); thumbnail.setContentDescription("Library");
+    thumbnail.setOnClickListener(v -> startActivity(new Intent(this, LibraryActivity.class)));
+    FrameLayout.LayoutParams left = new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL | Gravity.LEFT); left.leftMargin = dp(28);
+    bottom.addView(thumbnail, left);
+    shutter = new Button(this); shutter.setStateListAnimator(null); shutter.setContentDescription("Take photo");
+    shutter.setOnClickListener(v -> shoot()); setShutter(false);
+    bottom.addView(shutter, new FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER));
+    scanButton = chip("✦", v -> { if (tracker.locked()) { clearSubject(); hint.setText(IDLE); } else scan(); });
+    scanButton.setTextSize(24); scanButton.setTextColor(0xffffb454); scanButton.setContentDescription("Scan scene or cancel frame");
+    scanButton.setBackground(round(0xff222222));
+    FrameLayout.LayoutParams right = new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL | Gravity.RIGHT); right.rightMargin = dp(28);
+    bottom.addView(scanButton, right);
+    root.addView(bottom, new LinearLayout.LayoutParams(-1, dp(108)));
     setContentView(root);
 
     sensors = getSystemService(SensorManager.class);
     if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) start();
     else permission.launch(Manifest.permission.CAMERA);
+  }
+
+  private int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+  private static android.graphics.drawable.GradientDrawable round(int color) {
+    var d = new android.graphics.drawable.GradientDrawable(); d.setColor(color); d.setCornerRadius(100); return d;
+  }
+
+  private Button chip(String text, View.OnClickListener l) {
+    Button b = new Button(this, null, android.R.attr.borderlessButtonStyle);
+    b.setText(text); b.setAllCaps(false); b.setTextSize(13); b.setTextColor(Color.WHITE);
+    b.setMinWidth(0); b.setMinimumWidth(0); b.setPadding(0, 0, 0, 0); b.setOnClickListener(l);
+    return b;
+  }
+
+  private void cell(LinearLayout row, View v) { row.addView(v, new LinearLayout.LayoutParams(0, dp(44), 1)); }
+
+  private final Button[] modeButtons = new Button[4];
+  private Button mode(String text, View.OnClickListener action) {
+    int index = text.equals("PHOTO") ? 0 : text.equals("COACH") ? 1 : text.equals("POSE") ? 2 : 3;
+    Button b = chip(text, v -> {
+      for (Button other : modeButtons) other.setTextColor(Color.WHITE);
+      ((Button) v).setTextColor(0xffffb454); action.onClick(v);
+    });
+    b.setLetterSpacing(.08f); modeButtons[index] = b;
+    return b;
+  }
+
+  /** White ring around a white disc; turns yellow when the shot is lined up. */
+  private void setShutter(boolean lined) {
+    var ring = new android.graphics.drawable.GradientDrawable();
+    ring.setShape(android.graphics.drawable.GradientDrawable.OVAL); ring.setStroke(dp(4), lined ? 0xffffb454 : Color.WHITE);
+    var disc = new android.graphics.drawable.GradientDrawable();
+    disc.setShape(android.graphics.drawable.GradientDrawable.OVAL); disc.setColor(lined ? 0xffffb454 : Color.WHITE);
+    var layers = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{ring, disc});
+    layers.setLayerInset(1, dp(7), dp(7), dp(7), dp(7));
+    shutter.setBackground(layers);
+  }
+
+  private void toggleManual() {
+    if (isoRange == null) { hint.setText("This camera doesn't allow manual shutter and ISO."); return; }
+    manual = !manual; applyManual();
+  }
+
+  private void zoomButtons() {
+    zoomRow.removeAllViews();
+    var state = camera.getCameraInfo().getZoomState().getValue();
+    float min = state.getMinZoomRatio(), max = state.getMaxZoomRatio();
+    for (float z : new float[]{min < .95f ? min : 0, 1, 2, 5}) {
+      if (z == 0 || z > max + .01f) continue;
+      String label = z < 1 ? String.format(java.util.Locale.US, "%.1f", z) : String.valueOf((int) z);
+      Button b = chip(label, v -> {
+        camera.getCameraControl().setZoomRatio(z);
+        for (int i = 0; i < zoomRow.getChildCount(); i++) {
+          Button o = (Button) zoomRow.getChildAt(i); o.setTextColor(Color.WHITE); o.setBackground(null);
+        }
+        ((Button) v).setTextColor(0xffffb454); v.setBackground(round(0x99000000));
+      });
+      b.setContentDescription("Zoom " + label);
+      if (z == 1) { b.setTextColor(0xffffb454); b.setBackground(round(0x99000000)); }
+      zoomRow.addView(b, new LinearLayout.LayoutParams(dp(40), dp(40)));
+    }
+  }
+
+  private void showLatest() {
+    var items = Library.list(this);
+    if (items.isEmpty()) { thumbnail.setImageDrawable(null); return; }
+    java.io.File file = Library.thumb(items.get(0));
+    var o = new android.graphics.BitmapFactory.Options();
+    if (!file.exists()) { file = Library.photo(items.get(0)); o.inSampleSize = 8; }
+    thumbnail.setImageBitmap(android.graphics.BitmapFactory.decodeFile(file.getPath(), o));
   }
 
   interface Change { void to(int p); }
@@ -125,59 +277,212 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
         ProcessCameraProvider provider = future.get();
         Preview p = new Preview.Builder().build();
         p.setSurfaceProvider(preview.getSurfaceProvider());
-        capture = new ImageCapture.Builder().setFlashMode(flash).build();
+        CameraSelector selector = new CameraSelector.Builder().requireLensFacing(lens).build();
+        rawReady = ImageCapture.getImageCaptureCapabilities(provider.getCameraInfo(selector))
+            .getSupportedOutputFormats().contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG);
+        raw = raw && rawReady;
         ViewPort port = new ViewPort.Builder(new Rational(RATIOS[ratio][0], RATIOS[ratio][1]), Surface.ROTATION_0).build();
-        provider.unbindAll();
-        camera = provider.bindToLifecycle(this, new CameraSelector.Builder().requireLensFacing(lens).build(),
-            new UseCaseGroup.Builder().setViewPort(port).addUseCase(p).addUseCase(capture).build());
-        zoom.setProgress(0); exposure.setProgress(50);
+        try { bind(provider, selector, port, p); }
+        catch (Exception e) {
+          if (!raw) throw e;
+          raw = false; rawReady = false; bind(provider, selector, port, p);
+          hint.setText("RAW isn't available on this camera.");
+        }
+        rawButton.setText(raw ? "RAW on" : "RAW off");
+        Camera2CameraInfo info = Camera2CameraInfo.from(camera.getCameraInfo());
+        int[] caps = info.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        boolean sensor = false;
+        if (caps != null) for (int c : caps) sensor |= c == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR;
+        isoRange = sensor ? info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) : null;
+        timeRange = sensor ? info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) : null;
+        if (timeRange == null) isoRange = null;
+        zoom.setProgress(0); exposure.setProgress(50); zoomButtons(); applyManual();
       } catch (Exception e) { hint.setText("Camera unavailable: " + e.getMessage()); }
     }, ContextCompat.getMainExecutor(this));
+  }
+
+  private void bind(ProcessCameraProvider provider, CameraSelector selector, ViewPort port, Preview p) {
+    capture = new ImageCapture.Builder().setFlashMode(flash)
+        .setOutputFormat(raw ? ImageCapture.OUTPUT_FORMAT_RAW_JPEG : ImageCapture.OUTPUT_FORMAT_JPEG).build();
+    provider.unbindAll();
+    camera = provider.bindToLifecycle(this, selector,
+        new UseCaseGroup.Builder().setViewPort(port).addUseCase(p).addUseCase(capture).build());
+  }
+
+  private void applyManual() {
+    if (camera == null) return;
+    if (isoRange == null) manual = false;
+    manualButton.setText(manual ? "Manual" : "Auto");
+    manualPanel.setVisibility(manual ? View.VISIBLE : View.GONE);
+    ((View) exposure.getParent()).setVisibility(manual ? View.GONE : View.VISIBLE);
+    Camera2CameraControl control = Camera2CameraControl.from(camera.getCameraControl());
+    if (!manual) { control.clearCaptureRequestOptions(); return; }
+    long max = Math.min(timeRange.getUpper(), 1_000_000_000L);
+    iso = isoRange.clamp(iso); exposureNs = Math.max(timeRange.getLower(), Math.min(max, exposureNs));
+    control.setCaptureRequestOptions(new CaptureRequestOptions.Builder()
+        .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
+        .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs).build());
+    isoBar.setProgress((int) Math.round(100 * Math.log((double) iso / isoRange.getLower()) / Math.log((double) isoRange.getUpper() / isoRange.getLower())));
+    timeBar.setProgress((int) Math.round(100 * Math.log((double) exposureNs / timeRange.getLower()) / Math.log((double) max / timeRange.getLower())));
+    manualText.setText("ISO " + iso + "  ·  " + speed(exposureNs));
+  }
+
+  private static String speed(long ns) {
+    double s = ns / 1e9;
+    return s >= .5 ? String.format(java.util.Locale.US, "%.1fs", s) : "1/" + Math.round(1 / s) + "s";
   }
 
   private void scan() {
     Bitmap frame = preview.getBitmap();
     if (frame == null) return;
-    overlay.target = Composer.suggest(frame, (float) RATIOS[ratio][0] / RATIOS[ratio][1]);
-    overlay.invalidate(); guide(overlay.target);
+    clearSubject(); hint.setText("Reading the scene…");
+    coach.scan(frame, (float) RATIOS[ratio][0] / RATIOS[ratio][1], plan -> {
+      if (isDestroyed()) return;
+      follow(plan.frame, plan.subject);
+      advice = plan.tips.isEmpty() ? "" : String.join(" ", plan.tips.subList(0, Math.min(2, plan.tips.size())));
+      guide(overlay.target);
+    });
   }
+
+  private RectF frameAround(float x, float y) {
+    float px = x < .45f ? 1f / 3 : x > .55f ? 2f / 3 : .5f, py = y < .45f ? 1f / 3 : y > .55f ? 2f / 3 : .5f;
+    float left = x - px * .7f, top = y - py * .7f;
+    return new RectF(left, top, left + .7f, top + .7f);
+  }
+
+  private void follow(RectF frame, RectF subject) {
+    Bitmap now = preview.getBitmap();
+    home = new RectF(frame); overlay.target = new RectF(frame);
+    steady = 0; lastZoom = zoomNow(); scanButton.setText("✕");
+    if (now != null) { tracker.lock(now, subject); anchor = new RectF(subject); overlay.subject = new RectF(subject); }
+    overlay.invalidate();
+  }
+
+  private void clearSubject() {
+    tracker.clear(); home = null; steady = 0; if (scanButton != null) scanButton.setText("✦"); anchor = null; advice = "";
+    overlay.target = null; overlay.subject = null; overlay.lined = false; overlay.invalidate();
+    if (shutter != null) setShutter(false);
+  }
+
+  private static final String IDLE = "Drag to draw your frame, or tap ✦ to scan";
+
+  private float zoomNow() {
+    if (camera == null) return 1;
+    var state = camera.getCameraInfo().getZoomState().getValue();
+    return state == null ? 1 : state.getZoomRatio();
+  }
+
+  private static void scale(RectF r, float k) {
+    r.set(.5f + (r.left - .5f) * k, .5f + (r.top - .5f) * k, .5f + (r.right - .5f) * k, .5f + (r.bottom - .5f) * k);
+  }
+
+  private static boolean centred(RectF t) { return Math.abs(t.centerX() - .5f) <= .07f && Math.abs(t.centerY() - .5f) <= .07f; }
+
+  /** Once the frame is centred, move in on it, then take the photo. */
+  private void drive(RectF t) {
+    if (!autoShot || camera == null || !shutter.isEnabled() || !centred(t)) { steady = 0; return; }
+    float fill = Math.max(t.width(), t.height());
+    var state = camera.getCameraInfo().getZoomState().getValue();
+    if (fill < .86f && state.getZoomRatio() < state.getMaxZoomRatio() - .05f) {
+      steady = 0;
+      camera.getCameraControl().setZoomRatio(Math.min(state.getMaxZoomRatio(), state.getZoomRatio() * Math.min(1.07f, .9f / fill)));
+      hint.setText("Hold steady, moving in…");
+    } else if (++steady >= 6) {
+      clearSubject(); hint.setText("Got it"); shoot();
+    } else hint.setText("Hold it…");
+  }
+
+  private final Runnable track = new Runnable() {
+    public void run() {
+      if (!visible) return;
+      Bitmap now = tracker.locked() ? preview.getBitmap() : null;
+      float z = zoomNow();
+      if (now != null && Math.abs(z / lastZoom - 1) > .01f) {
+        // Zoom scales the picture about its centre: move the frame with it and lock again.
+        float k = z / lastZoom; lastZoom = z;
+        scale(home, k); scale(anchor, k); overlay.target = new RectF(home);
+        tracker.lock(now, anchor); overlay.invalidate();
+      } else if (now != null) {
+        RectF found = tracker.update(now);
+        if (found != null) {
+          overlay.subject = found; overlay.target = new RectF(home);
+          overlay.target.offset(found.centerX() - anchor.centerX(), found.centerY() - anchor.centerY());
+          if (overlay.subject != null && anchor.width() > .3f) overlay.subject = null;
+          guide(overlay.target);
+          drive(overlay.target);
+        } else if (tracker.lost > 8) {
+          clearSubject(); hint.setText("Lost the frame. Draw it again or tap ✦.");
+        }
+        overlay.invalidate();
+      }
+      overlay.postDelayed(this, 120);
+    }
+  };
+
+  private static boolean lined(float dx, float dy) { return Math.abs(dx) <= .07f && Math.abs(dy) <= .07f; }
 
   private void guide(RectF t) {
     float dx = t.centerX() - .5f, dy = t.centerY() - .5f, fill = Math.max(t.width(), t.height());
     StringBuilder s = new StringBuilder();
     if (Math.abs(dx) > .06f) s.append(dx < 0 ? "Turn left. " : "Turn right. ");
     if (Math.abs(dy) > .06f) s.append(dy < 0 ? "Tilt up. " : "Tilt down. ");
-    if (fill < .85f) s.append(String.format(java.util.Locale.US, "Zoom in about %.1fx.", Math.min(1 / fill, 4f)));
+    if (fill < .85f && !(autoShot && lined(dx, dy))) s.append(String.format(java.util.Locale.US, "Zoom in about %.1fx.", Math.min(1 / fill, 4f)));
     boolean lined = Math.abs(dx) <= .06f && Math.abs(dy) <= .06f;
-    shutter.setTextColor(lined ? 0xff7fe0c2 : Color.WHITE);
-    hint.setText(s.length() == 0 ? "Lined up. Shoot!" : s.toString().trim());
+    setShutter(lined); overlay.lined = lined;
+    hint.setText((s.length() == 0 ? "Lined up. Shoot!" : s.toString().trim()) + (advice.isEmpty() ? "" : "\n" + advice));
   }
 
   private void shoot() {
-    if (capture == null) return;
+    if (capture == null || camera == null) return;
     shutter.setEnabled(false);
-    File f = new File(getCacheDir(), "shot.jpg");
+    File item = Library.create(this);
     var meta = new ImageCapture.Metadata(); meta.setReversedHorizontal(lens == CameraSelector.LENS_FACING_FRONT);
-    var options = new ImageCapture.OutputFileOptions.Builder(f).setMetadata(meta).build();
+    var jpeg = new ImageCapture.OutputFileOptions.Builder(Library.photo(item)).setMetadata(meta).build();
     float z = camera.getCameraInfo().getZoomState().getValue().getZoomRatio();
-    capture.takePicture(options, ContextCompat.getMainExecutor(this), new ImageCapture.OnImageSavedCallback() {
+    String specs = String.format(java.util.Locale.US, "%.1fx", z) + (manual ? "  ISO " + iso + "  " + speed(exposureNs) : "");
+    boolean wantRaw = raw;
+    var callback = new ImageCapture.OnImageSavedCallback() {
+      int remaining = wantRaw ? 2 : 1; boolean failed;
       public void onImageSaved(ImageCapture.OutputFileResults r) {
-        shutter.setEnabled(true); edit(Uri.fromFile(f), String.format(java.util.Locale.US, "%.1fx zoom", z));
+        if (--remaining > 0 || failed) return;
+        shutter.setEnabled(true); open(item, specs, new java.text.SimpleDateFormat("yyyy.MM.dd", java.util.Locale.US).format(new java.util.Date()));
       }
-      public void onError(ImageCaptureException e) { shutter.setEnabled(true); hint.setText("Couldn't take the photo. Try again."); }
-    });
+      public void onError(ImageCaptureException e) {
+        if (failed) return;
+        failed = true; shutter.setEnabled(true); Library.delete(item); hint.setText("Couldn't take the photo. Try again.");
+      }
+    };
+    if (wantRaw) capture.takePicture(new ImageCapture.OutputFileOptions.Builder(Library.raw(item)).build(), jpeg,
+        ContextCompat.getMainExecutor(this), callback);
+    else capture.takePicture(jpeg, ContextCompat.getMainExecutor(this), callback);
   }
 
-  private void edit(Uri uri, String specs) {
-    startActivity(new Intent(this, EditActivity.class).setData(uri).putExtra("specs", specs));
+  private String takenDate(File item) {
+    try {
+      String taken = new androidx.exifinterface.media.ExifInterface(Library.photo(item))
+          .getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL);
+      if (taken != null && taken.length() >= 10) return taken.substring(0, 10).replace(':', '.');
+    } catch (java.io.IOException ignored) {}
+    return new java.text.SimpleDateFormat("yyyy.MM.dd", java.util.Locale.US).format(new java.util.Date());
   }
+
+  private void open(File item, String specs, String date) {
+    try { Library.write(item, new org.json.JSONObject().put("specs", specs).put("date", date)); }
+    catch (org.json.JSONException ignored) {}
+    startActivity(new Intent(this, EditActivity.class).putExtra("item", item.getName()));
+  }
+
+  @Override protected void onDestroy() { super.onDestroy(); coach.close(); }
 
   @Override protected void onResume() {
     super.onResume();
+    showLatest();
+    visible = true; overlay.removeCallbacks(track); overlay.post(track);
     Sensor g = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
     if (g != null) sensors.registerListener(this, g, SensorManager.SENSOR_DELAY_UI);
   }
-  @Override protected void onPause() { super.onPause(); sensors.unregisterListener(this); }
+  @Override protected void onPause() { super.onPause(); visible = false; clearSubject(); sensors.unregisterListener(this); }
   @Override public void onSensorChanged(SensorEvent e) {
     float roll = (float) Math.toDegrees(Math.atan2(e.values[0], e.values[1]));
     if (Math.abs(roll - overlay.roll) > .5f) { overlay.roll = roll; overlay.invalidate(); }

@@ -11,18 +11,31 @@ final class Overlay extends View {
   RectF target;            // 0..1 of this view
   int pose; float roll; boolean grid = true;
   private float startX, startY;
-  Runnable onDrawn;
+  RectF subject; boolean lined;
+  Runnable onDrawn, onSizing;
+  private boolean sizing;
+  java.util.function.BiConsumer<Float, Float> onTap;
 
   Overlay(Context c) { super(c); }
 
+  /** Drag to draw a frame, or drag a corner of the current one to resize it. */
   @Override public boolean onTouchEvent(MotionEvent e) {
     float x = Math.max(0, Math.min(1, e.getX() / getWidth())), y = Math.max(0, Math.min(1, e.getY() / getHeight()));
-    if (e.getAction() == MotionEvent.ACTION_DOWN) { startX = x; startY = y; return true; }
-    RectF r = new RectF(Math.min(x, startX), Math.min(y, startY), Math.max(x, startX), Math.max(y, startY));
-    if (r.width() > .15f && r.height() > .1f) {
-      target = r; invalidate();
-      if (e.getAction() == MotionEvent.ACTION_UP && onDrawn != null) onDrawn.run();
+    if (e.getAction() == MotionEvent.ACTION_DOWN) {
+      startX = x; startY = y; sizing = false;
+      if (target != null) for (float cx : new float[]{target.left, target.right}) for (float cy : new float[]{target.top, target.bottom})
+        if (Math.abs(x - cx) < .08f && Math.abs(y - cy) < .06f) {
+          startX = cx == target.left ? target.right : target.left; startY = cy == target.top ? target.bottom : target.top;
+        }
+      return true;
     }
+    RectF r = new RectF(Math.min(x, startX), Math.min(y, startY), Math.max(x, startX), Math.max(y, startY));
+    boolean up = e.getAction() == MotionEvent.ACTION_UP;
+    if (r.width() > .1f && r.height() > .07f) {
+      if (!sizing && onSizing != null) onSizing.run();
+      sizing = true; target = r; lined = false; invalidate();
+    } else if (up && !sizing && onTap != null) onTap.accept(x, y);
+    if (up && sizing && onDrawn != null) onDrawn.run();
     return true;
   }
 
@@ -37,8 +50,16 @@ final class Overlay extends View {
     paint.setColor(Math.abs(roll) < 1.5f ? 0xff7fe0c2 : 0xaaffffff);
     c.save(); c.rotate(roll, w / 2, h / 2); c.drawLine(w * .4f, h / 2, w * .6f, h / 2, paint); c.restore();
     if (target != null) {
-      paint.setColor(0xffffb454);
+      paint.setColor(lined ? 0xff7fe0c2 : 0xffffb454);
       c.drawRoundRect(target.left * w, target.top * h, target.right * w, target.bottom * h, 8 * d, 8 * d, paint);
+      paint.setStyle(Paint.Style.FILL); c.drawCircle(target.right * w, target.bottom * h, 6 * d, paint); paint.setStyle(Paint.Style.STROKE);
+    }
+    if (subject != null) {
+      paint.setColor(0xffffffff); paint.setStrokeWidth(2 * d);
+      float l = subject.left * w, t = subject.top * h, rt = subject.right * w, b = subject.bottom * h, n = 16 * d;
+      for (float x : new float[]{l, rt}) for (float y : new float[]{t, b}) {
+        c.drawLine(x, y, x + (x == l ? n : -n), y, paint); c.drawLine(x, y, x, y + (y == t ? n : -n), paint);
+      }
     }
     if (pose > 0) drawPose(c, w, h, d);
   }
