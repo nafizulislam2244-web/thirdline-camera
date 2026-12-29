@@ -67,6 +67,10 @@ public class EditActivity extends Activity {
       frame = (frame + 1) % Develop.FRAMES.length; frameButton.setText(Develop.FRAMES[frame]); refresh(); });
     stampButton = Ui.button(this, actions, stamp ? "Date on" : "Date off", v -> {
       stamp = !stamp; stampButton.setText(stamp ? "Date on" : "Date off"); refresh(); });
+    Ui.button(this, actions, "Blur", v -> blurDialog());
+    Ui.button(this, actions, "Import LUT", v -> startActivityForResult(
+        new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 7));
+    Ui.button(this, actions, "Remove LUT", v -> { tone.lut = null; new File(item, "look.cube").delete(); refresh(); });
     if (Library.raw(item).exists()) {
       Ui.button(this, actions, useRaw ? "From RAW" : "From JPEG", v -> {
         useRaw = !useRaw;
@@ -78,7 +82,50 @@ public class EditActivity extends Activity {
               ? "RAW saved to your gallery" : "Couldn't save the RAW file"));
     }
     setContentView(root);
+    File cube = new File(item, "look.cube");
+    if (cube.exists()) try { tone.lut = Lut.read(cube); } catch (Exception e) { toast("Couldn't load the saved LUT"); }
+    if (tone.blur > 0) findPerson(false);
     refresh();
+  }
+
+  @Override protected void onActivityResult(int request, int result, Intent data) {
+    super.onActivityResult(request, result, data);
+    if (request != 7 || result != RESULT_OK || data == null) return;
+    File cube = new File(item, "look.cube"), incoming = new File(item, "incoming.cube");
+    try {
+      incoming.delete(); Library.copy(this, data.getData(), incoming);
+      tone.lut = Lut.read(incoming); incoming.renameTo(cube); refresh();
+    } catch (Exception e) { incoming.delete(); toast("That isn't a 3D .cube LUT"); }
+  }
+
+  private void blurDialog() {
+    SeekBar s = new SeekBar(this); s.setMax(100); s.setProgress(tone.blur); s.setContentDescription("Background blur");
+    s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+      public void onProgressChanged(SeekBar b, int p, boolean user) {}
+      public void onStartTrackingTouch(SeekBar b) {}
+      public void onStopTrackingTouch(SeekBar b) {
+        tone.blur = b.getProgress();
+        if (tone.mask == null) findPerson(true); else refresh();
+      }
+    });
+    new android.app.AlertDialog.Builder(this).setTitle("Background blur (people)").setView(s).setPositiveButton("Done", null).show();
+  }
+
+  private void findPerson(boolean tell) {
+    var segmenter = com.google.mlkit.vision.segmentation.Segmentation.getClient(
+        new com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions.Builder()
+            .setDetectorMode(com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build());
+    segmenter.process(com.google.mlkit.vision.common.InputImage.fromBitmap(small, 0))
+        .addOnSuccessListener(m -> {
+          java.nio.FloatBuffer buffer = m.getBuffer().asFloatBuffer();
+          int[] px = new int[m.getWidth() * m.getHeight()]; float sum = 0;
+          for (int i = 0; i < px.length; i++) { float a = buffer.get(i); sum += a; px[i] = Math.round(a * 255) << 24; }
+          if (sum / px.length < .02f) { if (tell) toast("No person found to keep sharp"); tone.blur = 0; return; }
+          tone.mask = Bitmap.createBitmap(px, m.getWidth(), m.getHeight(), Bitmap.Config.ARGB_8888);
+          refresh();
+        })
+        .addOnFailureListener(e -> { if (tell) toast("Blur isn't available for this photo"); })
+        .addOnCompleteListener(t -> segmenter.close());
   }
 
   private void fail() { toast("Couldn't open that photo"); finish(); }
@@ -173,6 +220,7 @@ public class EditActivity extends Activity {
     frame = o.optInt("frame") % Develop.FRAMES.length; stamp = o.optBoolean("stamp"); useRaw = o.optBoolean("useRaw");
     specs = o.optString("specs"); date = o.optString("date", new SimpleDateFormat("yyyy.MM.dd", Locale.US).format(new Date()));
     JSONArray v = o.optJSONArray("values"), c = o.optJSONArray("curves"), h = o.optJSONArray("hsl");
+    tone.blur = o.optInt("blur");
     if (v != null) for (int i = 0; i < 8; i++) values[i] = v.optInt(i);
     if (c != null) for (int i = 0; i < 20; i++) tone.curves[i / 5][i % 5] = (float) c.optDouble(i, (i % 5) / 4.0);
     if (h != null) for (int i = 0; i < 24; i++) tone.hsl[i / 3][i % 3] = h.optInt(i);
@@ -185,7 +233,7 @@ public class EditActivity extends Activity {
       for (float[] line : tone.curves) for (float x : line) c.put(x);
       for (int[] line : tone.hsl) for (int x : line) h.put(x);
       Library.write(item, new JSONObject().put("frame", frame).put("stamp", stamp).put("useRaw", useRaw)
-          .put("specs", specs).put("date", date).put("values", v).put("curves", c).put("hsl", h));
+          .put("specs", specs).put("date", date).put("blur", tone.blur).put("values", v).put("curves", c).put("hsl", h));
     } catch (JSONException ignored) {}
   }
 
@@ -241,7 +289,7 @@ public class EditActivity extends Activity {
         File f = new File(getCacheDir(), "share.jpg");
         try (OutputStream o = new FileOutputStream(f)) { render(source).compress(Bitmap.CompressFormat.JPEG, 95, o); }
         if (share) {
-          Uri u = FileProvider.getUriForFile(this, "com.nabil.thirdline.files", f);
+          Uri u = FileProvider.getUriForFile(this, getPackageName() + ".files", f);
           Intent send = new Intent(Intent.ACTION_SEND).setType("image/jpeg").putExtra(Intent.EXTRA_STREAM, u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
           send.setClipData(ClipData.newRawUri("", u));
           runOnUiThread(() -> startActivity(Intent.createChooser(send, "Share photo")));

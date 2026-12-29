@@ -21,6 +21,7 @@ final class Develop {
   static final class Tone {
     final float[][] curves = new float[4][5];
     final int[][] hsl = new int[8][3];
+    Lut lut; Bitmap mask; int blur;
     Tone() { reset(); }
     void reset() {
       for (float[] c : curves) for (int i = 0; i < 5; i++) c[i] = i / 4f;
@@ -48,7 +49,8 @@ final class Develop {
 
   private static void grade(Bitmap bitmap, Tone tone) {
     boolean curved = tone.curved(), mixed = tone.mixed();
-    if (!curved && !mixed) return;
+    Lut lut = tone.lut;
+    if (!curved && !mixed && lut == null) return;
     int w = bitmap.getWidth(), h = bitmap.getHeight();
     int[] px = new int[w * h]; bitmap.getPixels(px, 0, w, 0, 0, w, h);
     int[] all = curve(tone.curves[0]);
@@ -76,13 +78,34 @@ final class Develop {
           hsv[2] = Math.max(0, Math.min(1, hsv[2] * (1 + a[2] / 200f * colour)));
           out = Color.HSVToColor(p >>> 24, hsv);
         }
-        px[i] = out;
+        px[i] = lut == null ? out : lut.apply(out);
       }
     });
     bitmap.setPixels(px, 0, w, 0, 0, w, h);
   }
 
+  /** Soft background, sharp person. */
+  private static Bitmap portrait(Bitmap src, Bitmap mask, int amount) {
+    int w = src.getWidth(), h = src.getHeight();
+    float k = 1 + amount / 100f * Math.max(w, h) / 90f;
+    Bitmap tiny = Bitmap.createScaledBitmap(src, Math.max(1, Math.round(w / k)), Math.max(1, Math.round(h / k)), true);
+    Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    Canvas c = new Canvas(out);
+    Paint smooth = new Paint(Paint.FILTER_BITMAP_FLAG);
+    Rect all = new Rect(0, 0, w, h);
+    c.drawBitmap(tiny, null, all, smooth);
+    Bitmap person = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    Canvas p = new Canvas(person);
+    p.drawBitmap(src, 0, 0, null);
+    Paint keep = new Paint(Paint.FILTER_BITMAP_FLAG);
+    keep.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+    p.drawBitmap(mask, null, all, keep);
+    c.drawBitmap(person, 0, 0, null);
+    return out;
+  }
+
   static Bitmap render(Bitmap src, int[] v, Tone tone, int frame, String date, String specs) {
+    if (tone.blur > 0 && tone.mask != null) src = portrait(src, tone.mask, tone.blur);
     int w = src.getWidth(), h = src.getHeight();
     Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
     Canvas c = new Canvas(out);

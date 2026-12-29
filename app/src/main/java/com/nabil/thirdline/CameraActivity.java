@@ -25,6 +25,9 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import androidx.camera.camera2.interop.*;
+import androidx.camera.extensions.ExtensionMode;
+import androidx.camera.extensions.ExtensionsManager;
+import androidx.camera.video.*;
 import java.io.File;
 
 @androidx.annotation.OptIn(markerClass = ExperimentalCamera2Interop.class)
@@ -43,9 +46,18 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
   private RectF home, anchor;     // planned frame and subject position when it was planned
   private boolean raw, rawReady, manual, visible;
   private android.util.Range<Integer> isoRange; private android.util.Range<Long> timeRange;
+  private static final String[] SCENES = {"Standard", "HDR", "Night"}, WB = {"WB auto", "Sunny", "Cloudy", "Tungsten", "Fluoro"};
+  private static final int[] WB_MODES = {CaptureRequest.CONTROL_AWB_MODE_AUTO, CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+      CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT, CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT, CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT};
+  private boolean videoMode, counting; private int scene, wb, timer;
+  private ExtensionsManager extensions;
+  private VideoCapture<Recorder> video; private Recording recording; private boolean paused;
+  private Button pauseButton, sceneButton;
+  private android.animation.ValueAnimator zoomAnimator;
+  private ActivityResultLauncher<String> microphone;
   private int iso = 200; private long exposureNs = 10_000_000L;
   private LinearLayout manualPanel; private SeekBar isoBar, timeBar; private TextView manualText;
-  private Button rawButton, manualButton;
+  private Button rawButton, manualButton, ratioButton;
   private ActivityResultLauncher<String> permission, picker;
 
   @Override protected void onCreate(Bundle state) {
@@ -60,6 +72,7 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
       catch (Exception e) { Library.delete(item); hint.setText("Couldn't import that photo."); }
     });
     coach = new Coach();
+    microphone = registerForActivityResult(new ActivityResultContracts.RequestPermission(), ok -> record(ok));
 
     getWindow().setStatusBarColor(Color.BLACK); getWindow().setNavigationBarColor(Color.BLACK);
     LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(Color.BLACK);
@@ -83,7 +96,10 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
     }));
     manualButton = chip("Auto", v -> toggleManual());
     cell(top, manualButton);
-    cell(top, chip("3:4", v -> { ratio = (ratio + 1) % 4; ((Button) v).setText(RATIO_NAMES[ratio]); clearSubject(); layoutBox(); }));
+    ratioButton = chip("3:4", v -> {
+      if (recording != null) return;
+      ratio = (ratio + 1) % 4; ((Button) v).setText(RATIO_NAMES[ratio]); clearSubject(); layoutBox(); });
+    cell(top, ratioButton);
 
     stage = new FrameLayout(this);
     box = new FrameLayout(this);
@@ -97,6 +113,8 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
       overlay.subject = null; advice = ""; guide(t);
     };
     overlay.onTap = (x, y) -> {
+      if (camera != null) camera.getCameraControl().startFocusAndMetering(new FocusMeteringAction.Builder(
+          preview.getMeteringPointFactory().createPoint(x * preview.getWidth(), y * preview.getHeight())).build());
       RectF s = new RectF(x - .12f, y - .08f, x + .12f, y + .08f);
       follow(new RectF(overlay.target == null ? frameAround(x, y) : overlay.target), s);
       advice = ""; guide(overlay.target);
@@ -130,6 +148,11 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
       lens = lens == CameraSelector.LENS_FACING_BACK ? CameraSelector.LENS_FACING_FRONT : CameraSelector.LENS_FACING_BACK;
       clearSubject(); manual = false; raw = false; start();
     }));
+    LinearLayout more = new LinearLayout(this); tray.addView(more);
+    sceneButton = chip(SCENES[0], v -> { scene = (scene + 1) % 3; raw = false; start(); });
+    cell(more, sceneButton);
+    cell(more, chip(WB[0], v -> { wb = (wb + 1) % WB.length; ((Button) v).setText(WB[wb]); applyManual(); }));
+    cell(more, chip("Timer off", v -> { timer = timer == 0 ? 3 : timer == 3 ? 10 : 0; ((Button) v).setText(timer == 0 ? "Timer off" : "Timer " + timer + "s"); }));
     cell(extras, chip("Auto shot on", v -> { autoShot = !autoShot; ((Button) v).setText(autoShot ? "Auto shot on" : "Auto shot off"); }));
     root.addView(tray);
 
@@ -143,7 +166,8 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
     manualPanel.setVisibility(View.GONE); root.addView(manualPanel);
 
     LinearLayout modes = new LinearLayout(this); modes.setGravity(Gravity.CENTER);
-    cell(modes, mode("PHOTO", v -> { clearSubject(); hint.setText(""); overlay.pose = 0; overlay.invalidate(); if (manual) toggleManual(); }));
+    cell(modes, mode("PHOTO", v -> { setVideo(false); clearSubject(); hint.setText(""); overlay.pose = 0; overlay.invalidate(); if (manual) toggleManual(); }));
+    cell(modes, mode("VIDEO", v -> { setVideo(true); hint.setText("Tap the shutter to record. Hold a zoom button for a crash zoom."); }));
     cell(modes, mode("COACH", v -> scan()));
     cell(modes, mode("POSE", v -> {
       overlay.pose = (overlay.pose + 1) % Overlay.POSES.length; overlay.invalidate();
@@ -153,6 +177,12 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
     modeButtons[0].setTextColor(0xffffb454);
     root.addView(modes, new LinearLayout.LayoutParams(-1, dp(44)));
 
+    pauseButton = chip("Pause", v -> {
+      if (recording == null) return;
+      paused = !paused; if (paused) recording.pause(); else recording.resume();
+      pauseButton.setText(paused ? "Resume" : "Pause");
+    });
+    pauseButton.setVisibility(View.GONE); root.addView(pauseButton, new LinearLayout.LayoutParams(-1, dp(40)));
     FrameLayout bottom = new FrameLayout(this);
     thumbnail = new ImageView(this); thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
     thumbnail.setBackground(round(0xff222222)); thumbnail.setClipToOutline(true); thumbnail.setContentDescription("Library");
@@ -160,7 +190,7 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
     FrameLayout.LayoutParams left = new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL | Gravity.LEFT); left.leftMargin = dp(28);
     bottom.addView(thumbnail, left);
     shutter = new Button(this); shutter.setStateListAnimator(null); shutter.setContentDescription("Take photo");
-    shutter.setOnClickListener(v -> shoot()); setShutter(false);
+    shutter.setOnClickListener(v -> press()); setShutter(false);
     bottom.addView(shutter, new FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER));
     scanButton = chip("✦", v -> { if (tracker.locked()) { clearSubject(); hint.setText(IDLE); } else scan(); });
     scanButton.setTextSize(24); scanButton.setTextColor(0xffffb454); scanButton.setContentDescription("Scan scene or cancel frame");
@@ -190,14 +220,14 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
 
   private void cell(LinearLayout row, View v) { row.addView(v, new LinearLayout.LayoutParams(0, dp(44), 1)); }
 
-  private final Button[] modeButtons = new Button[4];
+  private final Button[] modeButtons = new Button[5];
   private Button mode(String text, View.OnClickListener action) {
-    int index = text.equals("PHOTO") ? 0 : text.equals("COACH") ? 1 : text.equals("POSE") ? 2 : 3;
+    int index = java.util.Arrays.asList("PHOTO", "VIDEO", "COACH", "POSE", "PRO").indexOf(text);
     Button b = chip(text, v -> {
       for (Button other : modeButtons) other.setTextColor(Color.WHITE);
       ((Button) v).setTextColor(0xffffb454); action.onClick(v);
     });
-    b.setLetterSpacing(.08f); modeButtons[index] = b;
+    b.setLetterSpacing(.04f); modeButtons[index] = b;
     return b;
   }
 
@@ -225,16 +255,78 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
       if (z == 0 || z > max + .01f) continue;
       String label = z < 1 ? String.format(java.util.Locale.US, "%.1f", z) : String.valueOf((int) z);
       Button b = chip(label, v -> {
-        camera.getCameraControl().setZoomRatio(z);
+        zoomTo(z, 900);
         for (int i = 0; i < zoomRow.getChildCount(); i++) {
           Button o = (Button) zoomRow.getChildAt(i); o.setTextColor(Color.WHITE); o.setBackground(null);
         }
         ((Button) v).setTextColor(0xffffb454); v.setBackground(round(0x99000000));
       });
       b.setContentDescription("Zoom " + label);
+      b.setOnLongClickListener(v -> { zoomTo(z == 1 ? Math.min(3, max) : z, 180); return true; });
       if (z == 1) { b.setTextColor(0xffffb454); b.setBackground(round(0x99000000)); }
       zoomRow.addView(b, new LinearLayout.LayoutParams(dp(40), dp(40)));
     }
+  }
+
+  private void zoomTo(float target, long millis) {
+    if (camera == null) return;
+    if (zoomAnimator != null) zoomAnimator.cancel();
+    zoomAnimator = android.animation.ValueAnimator.ofFloat(zoomNow(), target);
+    zoomAnimator.setDuration(millis);
+    zoomAnimator.addUpdateListener(a -> camera.getCameraControl().setZoomRatio((float) a.getAnimatedValue()));
+    zoomAnimator.start();
+  }
+
+  private void setVideo(boolean on) {
+    if (videoMode == on || recording != null) return;
+    videoMode = on; raw = false; clearSubject(); ratio = on ? 3 : 0; ratioButton.setText(RATIO_NAMES[ratio]);
+    setShutter(false); layoutBox();
+  }
+
+  /** Shutter: record in video mode, otherwise photo with optional countdown. */
+  private void press() {
+    if (videoMode) {
+      if (recording != null) { recording.stop(); return; }
+      if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) record(true);
+      else microphone.launch(Manifest.permission.RECORD_AUDIO);
+    } else if (timer == 0) shoot();
+    else if (!counting) { counting = true; count(timer); }
+  }
+
+  private void count(int left) {
+    if (!visible) { counting = false; return; }
+    if (left == 0) { counting = false; hint.setText(""); shoot(); return; }
+    hint.setText(String.valueOf(left));
+    hint.postDelayed(() -> count(left - 1), 1000);
+  }
+
+  private void record(boolean sound) {
+    if (video == null || recording != null) return;
+    var values = new android.content.ContentValues();
+    values.put(android.provider.MediaStore.Video.Media.DISPLAY_NAME, "Thirdline_" + System.currentTimeMillis() + ".mp4");
+    values.put(android.provider.MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+    if (android.os.Build.VERSION.SDK_INT >= 29) values.put(android.provider.MediaStore.Video.Media.RELATIVE_PATH, "Movies/Thirdline");
+    var out = new MediaStoreOutputOptions.Builder(getContentResolver(), android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        .setContentValues(values).build();
+    try {
+      var pending = video.getOutput().prepareRecording(this, out);
+      if (sound && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        pending = pending.withAudioEnabled();
+      paused = false;
+      recording = pending.start(ContextCompat.getMainExecutor(this), event -> {
+        if (event instanceof VideoRecordEvent.Status) {
+          long seconds = event.getRecordingStats().getRecordedDurationNanos() / 1_000_000_000L;
+          hint.setText(String.format(java.util.Locale.US, "● %02d:%02d%s", seconds / 60, seconds % 60, paused ? " paused" : ""));
+        } else if (event instanceof VideoRecordEvent.Finalize) {
+          recording = null; pauseButton.setVisibility(View.GONE); pauseButton.setText("Pause"); setShutter(false);
+          VideoRecordEvent.Finalize done = (VideoRecordEvent.Finalize) event;
+          hint.setText(done.hasError() && done.getError() != VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE
+              ? "The video couldn't be saved." : "Video saved to Movies/Thirdline");
+        }
+      });
+      pauseButton.setVisibility(View.VISIBLE);
+      shutter.setBackground(round(0xffff453a));
+    } catch (Exception e) { hint.setText("Couldn't start recording."); }
   }
 
   private void showLatest() {
@@ -270,6 +362,7 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
   }
 
   private void start() {
+    if (recording != null) return;
     if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
     var future = ProcessCameraProvider.getInstance(this);
     future.addListener(() -> {
@@ -278,7 +371,21 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
         Preview p = new Preview.Builder().build();
         p.setSurfaceProvider(preview.getSurfaceProvider());
         CameraSelector selector = new CameraSelector.Builder().requireLensFacing(lens).build();
-        rawReady = ImageCapture.getImageCaptureCapabilities(provider.getCameraInfo(selector))
+        if (scene != 0 && !videoMode) {
+          if (extensions == null) {
+            var loading = ExtensionsManager.getInstanceAsync(this, provider);
+            loading.addListener(() -> {
+              try { extensions = loading.get(); start(); }
+              catch (Exception e) { scene = 0; start(); }
+            }, ContextCompat.getMainExecutor(this));
+            return;
+          }
+          int wanted = scene == 1 ? ExtensionMode.HDR : ExtensionMode.NIGHT;
+          if (extensions.isExtensionAvailable(selector, wanted)) selector = extensions.getExtensionEnabledCameraSelector(selector, wanted);
+          else { hint.setText("This phone doesn't offer " + SCENES[scene] + " mode to apps."); scene = 0; }
+        }
+        sceneButton.setText(SCENES[scene]);
+        rawReady = scene == 0 && !videoMode && ImageCapture.getImageCaptureCapabilities(provider.getCameraInfo(selector))
             .getSupportedOutputFormats().contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG);
         raw = raw && rawReady;
         ViewPort port = new ViewPort.Builder(new Rational(RATIOS[ratio][0], RATIOS[ratio][1]), Surface.ROTATION_0).build();
@@ -302,6 +409,18 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
   }
 
   private void bind(ProcessCameraProvider provider, CameraSelector selector, ViewPort port, Preview p) {
+    if (videoMode) {
+      provider.unbindAll();
+      Recorder recorder = new Recorder.Builder().setQualitySelector(QualitySelector.fromOrderedList(
+          java.util.Arrays.asList(Quality.UHD, Quality.FHD, Quality.HD), FallbackStrategy.lowerQualityOrHigherThan(Quality.HD))).build();
+      VideoCapture.Builder<Recorder> builder = new VideoCapture.Builder<>(recorder);
+      if (Recorder.getVideoCapabilities(provider.getCameraInfo(selector)).isStabilizationSupported()) builder.setVideoStabilizationEnabled(true);
+      video = builder.build(); capture = null;
+      camera = provider.bindToLifecycle(this, selector,
+          new UseCaseGroup.Builder().setViewPort(port).addUseCase(p).addUseCase(video).build());
+      return;
+    }
+    video = null;
     capture = new ImageCapture.Builder().setFlashMode(flash)
         .setOutputFormat(raw ? ImageCapture.OUTPUT_FORMAT_RAW_JPEG : ImageCapture.OUTPUT_FORMAT_JPEG).build();
     provider.unbindAll();
@@ -316,10 +435,12 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
     manualPanel.setVisibility(manual ? View.VISIBLE : View.GONE);
     ((View) exposure.getParent()).setVisibility(manual ? View.GONE : View.VISIBLE);
     Camera2CameraControl control = Camera2CameraControl.from(camera.getCameraControl());
-    if (!manual) { control.clearCaptureRequestOptions(); return; }
+    CaptureRequestOptions.Builder options = new CaptureRequestOptions.Builder();
+    if (wb != 0) options.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, WB_MODES[wb]);
+    if (!manual) { control.setCaptureRequestOptions(options.build()); return; }
     long max = Math.min(timeRange.getUpper(), 1_000_000_000L);
     iso = isoRange.clamp(iso); exposureNs = Math.max(timeRange.getLower(), Math.min(max, exposureNs));
-    control.setCaptureRequestOptions(new CaptureRequestOptions.Builder()
+    control.setCaptureRequestOptions(options
         .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
         .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
         .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs).build());
@@ -389,7 +510,7 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
       camera.getCameraControl().setZoomRatio(Math.min(state.getMaxZoomRatio(), state.getZoomRatio() * Math.min(1.07f, .9f / fill)));
       hint.setText("Hold steady, moving in…");
     } else if (++steady >= 6) {
-      clearSubject(); hint.setText("Got it"); shoot();
+      clearSubject(); hint.setText("Framed"); if (!videoMode) shoot();
     } else hint.setText("Hold it…");
   }
 
@@ -482,7 +603,7 @@ public class CameraActivity extends ComponentActivity implements SensorEventList
     Sensor g = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
     if (g != null) sensors.registerListener(this, g, SensorManager.SENSOR_DELAY_UI);
   }
-  @Override protected void onPause() { super.onPause(); visible = false; clearSubject(); sensors.unregisterListener(this); }
+  @Override protected void onPause() { super.onPause(); if (recording != null) recording.stop(); visible = false; clearSubject(); sensors.unregisterListener(this); }
   @Override public void onSensorChanged(SensorEvent e) {
     float roll = (float) Math.toDegrees(Math.atan2(e.values[0], e.values[1]));
     if (Math.abs(roll - overlay.roll) > .5f) { overlay.roll = roll; overlay.invalidate(); }
